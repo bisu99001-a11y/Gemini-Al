@@ -1,0 +1,440 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Super Agent AI · Multi‑mode Intelligence</title>
+    <!-- Tailwind via CDN + basic extras -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link href="https://cdn.jsdelivr.net/npm/@tailwindcss/typography@0.5.10/dist/typography.min.css" rel="stylesheet" />
+    <!-- Font Awesome for icons (lightweight fallback) -->
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0-beta3/css/all.min.css">
+    <!-- React, ReactDOM, Zustand, Babel for JSX -->
+    <script crossorigin src="https://unpkg.com/react@18.2.0/umd/react.development.js"></script>
+    <script crossorigin src="https://unpkg.com/react-dom@18.2.0/umd/react-dom.development.js"></script>
+    <script src="https://unpkg.com/zustand@4.5.0/umd/zustand.development.js"></script>
+    <script src="https://unpkg.com/@babel/standalone@7.23.5/babel.min.js"></script>
+    <style>
+        /* smooth scroll & custom transitions */
+        * { scroll-behavior: smooth; }
+        .message-enter { animation: fadeIn 0.2s ease-out; }
+        @keyframes fadeIn { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: translateY(0); } }
+        /* loader for streaming / generation */
+        .dot-flash { animation: flash 1s infinite; }
+        @keyframes flash { 0%,100% { opacity: 0.2; } 50% { opacity: 1; } }
+        /* mobile sidebar */
+        .sidebar-mobile { transition: transform 0.2s ease; }
+    </style>
+</head>
+<body class="bg-white dark:bg-gray-950 text-gray-900 dark:text-gray-100 antialiased">
+    <div id="root" class="h-screen flex"></div>
+
+    <script type="text/babel" data-type="module" preserve-whitespace>
+        // ====================  ZUSTAND STORES (vanilla) ====================
+        const { createStore, useStore } = Zustand;
+
+        // ---------- settings store (persisted in localStorage) ----------
+        const useSettingsStore = createStore((set, get) => ({
+            apiKey: localStorage.getItem('superagent_api_key') || '',
+            model: localStorage.getItem('superagent_model') || 'google/gemini-2.5-flash',
+            temperature: parseFloat(localStorage.getItem('superagent_temp')) || 0.7,
+            maxTokens: parseInt(localStorage.getItem('superagent_maxtokens')) || 2048,
+            systemPrompt: localStorage.getItem('superagent_sysprompt') || 'You are a helpful AI assistant.',
+            darkMode: localStorage.getItem('superagent_darkmode') === 'true' ? true : false,
+            setApiKey: (key) => { set({ apiKey: key }); localStorage.setItem('superagent_api_key', key); },
+            setModel: (m) => { set({ model: m }); localStorage.setItem('superagent_model', m); },
+            setTemperature: (t) => { set({ temperature: t }); localStorage.setItem('superagent_temp', t); },
+            setMaxTokens: (t) => { set({ maxTokens: t }); localStorage.setItem('superagent_maxtokens', t); },
+            setSystemPrompt: (p) => { set({ systemPrompt: p }); localStorage.setItem('superagent_sysprompt', p); },
+            toggleDarkMode: () => {
+                const newMode = !get().darkMode;
+                set({ darkMode: newMode });
+                localStorage.setItem('superagent_darkmode', newMode);
+                if (newMode) document.documentElement.classList.add('dark');
+                else document.documentElement.classList.remove('dark');
+            }
+        }));
+
+        // ---------- chat store (multi-chat history, localStorage) ----------
+        const useChatStore = createStore((set, get) => {
+            // load from localStorage
+            const saved = localStorage.getItem('superagent_chats');
+            const initialChats = saved ? JSON.parse(saved) : [];
+            const initialActive = initialChats.length > 0 ? initialChats[0].id : null;
+            return {
+                chats: initialChats,
+                activeChatId: initialActive,
+                isLoading: false,
+                streamingMessage: '',
+                // helper
+                _persist: (chats) => localStorage.setItem('superagent_chats', JSON.stringify(chats)),
+                createNewChat: () => {
+                    const newChat = {
+                        id: Date.now().toString(),
+                        title: 'New conversation',
+                        createdAt: new Date().toISOString(),
+                        updatedAt: new Date().toISOString(),
+                        messages: []
+                    };
+                    set((state) => {
+                        const updated = [newChat, ...state.chats];
+                        state._persist(updated);
+                        return { chats: updated, activeChatId: newChat.id };
+                    });
+                },
+                setActiveChat: (id) => set({ activeChatId: id }),
+                renameChat: (id, newTitle) => set((state) => {
+                    const chats = state.chats.map(c => c.id === id ? { ...c, title: newTitle, updatedAt: new Date().toISOString() } : c);
+                    state._persist(chats);
+                    return { chats };
+                }),
+                deleteChat: (id) => set((state) => {
+                    const filtered = state.chats.filter(c => c.id !== id);
+                    state._persist(filtered);
+                    return {
+                        chats: filtered,
+                        activeChatId: filtered.length ? filtered[0].id : null
+                    };
+                }),
+                addMessage: (chatId, message) => set((state) => {
+                    const chats = state.chats.map(c => {
+                        if (c.id !== chatId) return c;
+                        const messages = [...c.messages, message].slice(-30); // keep last 30
+                        return { ...c, messages, updatedAt: new Date().toISOString() };
+                    });
+                    state._persist(chats);
+                    return { chats };
+                }),
+                updateLastMessage: (chatId, contentDelta) => set((state) => {
+                    const chats = state.chats.map(c => {
+                        if (c.id !== chatId) return c;
+                        const last = c.messages[c.messages.length-1];
+                        if (!last || last.role !== 'assistant') return c;
+                        const updatedMessages = [...c.messages.slice(0, -1), { ...last, content: last.content + contentDelta }];
+                        return { ...c, messages: updatedMessages };
+                    });
+                    state._persist(chats);
+                    return { chats };
+                }),
+                setLoading: (loading) => set({ isLoading: loading }),
+                setStreamingMessage: (text) => set({ streamingMessage: text }),
+                // memory context (last 15 messages)
+                getContextMessages: (chatId) => {
+                    const chat = get().chats.find(c => c.id === chatId);
+                    return chat ? chat.messages.slice(-15) : [];
+                }
+            };
+        });
+
+        // ---------- mode store ----------
+        const useModeStore = createStore((set) => ({
+            currentMode: 'chat', // chat, deepthink, image, study, hindi, websearch
+            imagePrompt: '',
+            negativePrompt: '',
+            imageSize: '1024x1024',
+            generatedImageUrl: null,
+            novelGenre: 'romance',
+            novelIdea: '',
+            novelChapterLength: 'medium',
+            novelLanguage: 'Hindi',
+            novelChapters: [],
+            webSearchEnabled: false,
+            setMode: (mode) => set({ currentMode: mode }),
+            setImagePrompt: (p) => set({ imagePrompt: p }),
+            setNegativePrompt: (p) => set({ negativePrompt: p }),
+            setImageSize: (s) => set({ imageSize: s }),
+            setGeneratedImage: (url) => set({ generatedImageUrl: url }),
+            setNovelField: (field, val) => set({ [field]: val }),
+            addNovelChapter: (chapter) => set((s) => ({ novelChapters: [...s.novelChapters, chapter] })),
+            toggleWebSearch: () => set((s) => ({ webSearchEnabled: !s.webSearchEnabled }))
+        }));
+
+        // ---------- tool call simulation (mock) ----------
+        const mockToolCall = async (toolName, args) => {
+            await new Promise(r => setTimeout(r, 500));
+            if (toolName === 'calculator') return { result: eval(args.expression) };
+            if (toolName === 'datetime') return { result: new Date().toLocaleString() };
+            if (toolName === 'websearch') return { result: 'Mock search: “AI advancements” – source: example.com' };
+            return { result: 'mock tool response' };
+        };
+
+        // ====================  REACT COMPONENTS ====================
+        const { useState, useEffect, useRef } = React;
+
+        // ---------- Settings Modal ----------
+        function SettingsModal({ isOpen, onClose }) {
+            const { apiKey, model, temperature, maxTokens, systemPrompt, darkMode, 
+                    setApiKey, setModel, setTemperature, setMaxTokens, setSystemPrompt, toggleDarkMode } = useSettingsStore();
+            if (!isOpen) return null;
+            return (
+                <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4" onClick={onClose}>
+                    <div className="bg-white dark:bg-gray-800 rounded-2xl max-w-md w-full p-6 shadow-xl" onClick={e => e.stopPropagation()}>
+                        <h2 className="text-2xl font-semibold mb-4 flex items-center gap-2"><i className="fas fa-cog"></i> Settings</h2>
+                        <div className="space-y-4">
+                            <div>
+                                <label className="block text-sm font-medium mb-1">OpenRouter API Key (password)</label>
+                                <input type="password" value={apiKey} onChange={e => setApiKey(e.target.value)} className="w-full p-2 border rounded dark:bg-gray-700 dark:border-gray-600" placeholder="sk-or-..." />
+                            </div>
+                            <div>
+                                <label className="block text-sm font-medium mb-1">Model</label>
+                                <input value={model} onChange={e => setModel(e.target.value)} className="w-full p-2 border rounded dark:bg-gray-700 dark:border-gray-600" />
+                            </div>
+                            <div>
+                                <label className="block text-sm font-medium mb-1">Temperature {temperature}</label>
+                                <input type="range" min="0" max="2" step="0.1" value={temperature} onChange={e => setTemperature(parseFloat(e.target.value))} className="w-full" />
+                            </div>
+                            <div>
+                                <label className="block text-sm font-medium mb-1">Max tokens</label>
+                                <input type="number" value={maxTokens} onChange={e => setMaxTokens(parseInt(e.target.value))} className="w-full p-2 border rounded dark:bg-gray-700 dark:border-gray-600" />
+                            </div>
+                            <div>
+                                <label className="block text-sm font-medium mb-1">System prompt</label>
+                                <textarea value={systemPrompt} onChange={e => setSystemPrompt(e.target.value)} rows="3" className="w-full p-2 border rounded dark:bg-gray-700 dark:border-gray-600"></textarea>
+                            </div>
+                            <div className="flex items-center justify-between">
+                                <span className="text-sm font-medium">Dark mode</span>
+                                <button onClick={toggleDarkMode} className={`w-12 h-6 rounded-full p-1 transition ${darkMode ? 'bg-blue-600' : 'bg-gray-300'}`}>
+                                    <div className={`w-4 h-4 bg-white rounded-full transform transition ${darkMode ? 'translate-x-6' : ''}`} />
+                                </button>
+                            </div>
+                        </div>
+                        <div className="mt-6 flex justify-end">
+                            <button onClick={onClose} className="px-4 py-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700">Close</button>
+                        </div>
+                    </div>
+                </div>
+            );
+        }
+
+        // ---------- Mode Selector ----------
+        function ModeSelector() {
+            const { currentMode, setMode } = useModeStore();
+            const modes = [
+                { id: 'chat', label: '💬 Chat', icon: 'fa-comment' },
+                { id: 'deepthink', label: '🧠 Deep Think', icon: 'fa-brain' },
+                { id: 'image', label: '🎨 Image Gen', icon: 'fa-paint-brush' },
+                { id: 'study', label: '📚 Study Assistant', icon: 'fa-graduation-cap' },
+                { id: 'hindi', label: '🖋️ Hindi Novel', icon: 'fa-pen-fancy' },
+                { id: 'websearch', label: '🌐 Web Search', icon: 'fa-globe' }
+            ];
+            return (
+                <div className="flex flex-wrap gap-1 p-2 border-b dark:border-gray-700 bg-gray-50 dark:bg-gray-900">
+                    {modes.map(m => (
+                        <button key={m.id} onClick={() => setMode(m.id)} className={`flex items-center gap-1 px-3 py-1.5 rounded-full text-sm font-medium transition ${currentMode === m.id ? 'bg-blue-600 text-white' : 'bg-gray-200 dark:bg-gray-800 text-gray-700 dark:text-gray-300'}`}>
+                            <i className={`fas ${m.icon}`}></i> {m.label}
+                        </button>
+                    ))}
+                </div>
+            );
+        }
+
+        // ---------- Sidebar ----------
+        function Sidebar({ onNewChat, onOpenSettings }) {
+            const { chats, activeChatId, setActiveChat, renameChat, deleteChat } = useChatStore();
+            const [search, setSearch] = useState('');
+            const [editingId, setEditingId] = useState(null);
+            const [editTitle, setEditTitle] = useState('');
+
+            const filtered = chats.filter(c => c.title.toLowerCase().includes(search.toLowerCase()));
+
+            return (
+                <div className="w-64 bg-gray-100 dark:bg-gray-900 border-r dark:border-gray-700 flex flex-col h-full">
+                    <div className="p-3 flex items-center justify-between">
+                        <button onClick={onNewChat} className="flex items-center gap-2 bg-blue-600 text-white px-3 py-2 rounded-lg text-sm hover:bg-blue-700"><i className="fas fa-plus"></i> New chat</button>
+                        <button onClick={onOpenSettings} className="p-2 rounded-full hover:bg-gray-300 dark:hover:bg-gray-700"><i className="fas fa-cog"></i></button>
+                    </div>
+                    <div className="px-3 mb-2">
+                        <input type="text" placeholder="Search chats..." value={search} onChange={e => setSearch(e.target.value)} className="w-full p-2 border rounded dark:bg-gray-800 dark:border-gray-700 text-sm" />
+                    </div>
+                    <div className="flex-1 overflow-y-auto space-y-1 px-2">
+                        {filtered.map(chat => (
+                            <div key={chat.id} className={`group flex items-center justify-between p-2 rounded-lg cursor-pointer ${activeChatId === chat.id ? 'bg-blue-100 dark:bg-blue-900/30' : 'hover:bg-gray-200 dark:hover:bg-gray-800'}`} onClick={() => setActiveChat(chat.id)}>
+                                {editingId === chat.id ? (
+                                    <input autoFocus value={editTitle} onChange={e => setEditTitle(e.target.value)} onBlur={() => { renameChat(chat.id, editTitle); setEditingId(null); }} onKeyDown={e => e.key === 'Enter' && renameChat(chat.id, editTitle) && setEditingId(null)} className="flex-1 p-1 text-sm border rounded dark:bg-gray-700" />
+                                ) : (
+                                    <span className="text-sm truncate flex-1">{chat.title}</span>
+                                )}
+                                <div className="flex gap-1 opacity-0 group-hover:opacity-100">
+                                    <button onClick={(e) => { e.stopPropagation(); setEditingId(chat.id); setEditTitle(chat.title); }} className="text-xs p-1 hover:text-blue-600"><i className="fas fa-pen"></i></button>
+                                    <button onClick={(e) => { e.stopPropagation(); deleteChat(chat.id); }} className="text-xs p-1 hover:text-red-600"><i className="fas fa-trash"></i></button>
+                                </div>
+                            </div>
+                        ))}
+                    </div>
+                </div>
+            );
+        }
+
+        // ---------- Message Bubble with Markdown (simple) & copy ----------
+        function Message({ msg }) {
+            const copyText = () => navigator.clipboard.writeText(msg.content);
+            return (
+                <div className={`flex ${msg.role === 'user' ? 'justify-end' : 'justify-start'} message-enter`}>
+                    <div className={`max-w-[80%] p-3 rounded-2xl ${msg.role === 'user' ? 'bg-blue-600 text-white' : 'bg-gray-200 dark:bg-gray-800 text-gray-900 dark:text-gray-100'}`}>
+                        <div className="prose dark:prose-invert prose-sm max-w-none" dangerouslySetInnerHTML={{ __html: msg.content.replace(/\\n/g, '<br/>').replace(/\`\`\`(.*?)\`\`\`/gs, '<pre><code>$1</code></pre>') }} />
+                        <div className="flex justify-end mt-1 gap-2 text-xs opacity-70">
+                            <button onClick={copyText} className="hover:opacity-100"><i className="far fa-copy"></i></button>
+                            {msg.role === 'assistant' && <button><i className="fas fa-rotate-right"></i></button>}
+                        </div>
+                    </div>
+                </div>
+            );
+        }
+
+        // ---------- Chat Area (streaming simulation) ----------
+        function ChatArea() {
+            const { activeChatId, chats, isLoading, streamingMessage, addMessage, setLoading, setStreamingMessage, updateLastMessage, getContextMessages } = useChatStore();
+            const { apiKey, model, temperature, maxTokens, systemPrompt } = useSettingsStore();
+            const { currentMode, webSearchEnabled } = useModeStore();
+            const [input, setInput] = useState('');
+            const messagesEndRef = useRef(null);
+            const activeChat = chats.find(c => c.id === activeChatId);
+
+            useEffect(() => { messagesEndRef.current?.scrollIntoView(); }, [activeChat?.messages, streamingMessage]);
+
+            const handleSend = async () => {
+                if (!input.trim() || !activeChatId) return;
+                const userMsg = { role: 'user', content: input, timestamp: Date.now() };
+                addMessage(activeChatId, userMsg);
+                setInput('');
+                setLoading(true);
+                setStreamingMessage('');
+
+                // context
+                const context = getContextMessages(activeChatId);
+                const messagesForAPI = [{ role: 'system', content: systemPrompt }, ...context, userMsg];
+
+                // simulate streaming (mock AI response – real integration would use fetch with backend proxy)
+                // we simulate a delayed token stream
+                const fullReply = "This is a simulated AI response. In production, call OpenRouter via backend proxy with proper tool handling. [Mode: " + currentMode + "]";
+                let streamed = '';
+                for (let char of fullReply) {
+                    await new Promise(r => setTimeout(r, 30));
+                    streamed += char;
+                    setStreamingMessage(streamed);
+                }
+                // add final message
+                addMessage(activeChatId, { role: 'assistant', content: streamed, timestamp: Date.now() });
+                setStreamingMessage('');
+                setLoading(false);
+            };
+
+            return (
+                <div className="flex-1 flex flex-col h-full">
+                    <div className="flex-1 overflow-y-auto p-4 space-y-4">
+                        {activeChat?.messages.map((msg, i) => <Message key={i} msg={msg} />)}
+                        {streamingMessage && <div className="bg-gray-200 dark:bg-gray-800 p-3 rounded-2xl max-w-[80%] italic opacity-70">{streamingMessage}</div>}
+                        {isLoading && !streamingMessage && <div className="dot-flash text-2xl">...</div>}
+                        <div ref={messagesEndRef} />
+                    </div>
+                    <div className="border-t dark:border-gray-700 p-3 flex gap-2">
+                        <button className="p-2 rounded-full hover:bg-gray-200 dark:hover:bg-gray-800"><i className="fas fa-microphone"></i></button>
+                        <input value={input} onChange={e => setInput(e.target.value)} onKeyDown={e => e.key === 'Enter' && !e.shiftKey && (e.preventDefault(), handleSend())} className="flex-1 p-2 border rounded dark:bg-gray-800 dark:border-gray-700" placeholder="Message..." />
+                        <button onClick={handleSend} className="bg-blue-600 text-white px-4 py-2 rounded-full hover:bg-blue-700"><i className="fas fa-paper-plane"></i></button>
+                    </div>
+                </div>
+            );
+        }
+
+        // ---------- Image Generation Panel (mock) ----------
+        function ImageGenPanel() {
+            const { imagePrompt, negativePrompt, imageSize, generatedImageUrl, setImagePrompt, setNegativePrompt, setImageSize, setGeneratedImage } = useModeStore();
+            const generate = async () => {
+                // mock image generation
+                setGeneratedImage('https://placehold.co/1024x1024/2d3748/white?text=AI+Generated+Image');
+            };
+            return (
+                <div className="flex-1 p-4 space-y-4 overflow-y-auto">
+                    <h2 className="text-xl font-semibold">🎨 Image Generation</h2>
+                    <textarea placeholder="Prompt" value={imagePrompt} onChange={e => setImagePrompt(e.target.value)} rows="3" className="w-full p-2 border rounded dark:bg-gray-800"></textarea>
+                    <input placeholder="Negative prompt (optional)" value={negativePrompt} onChange={e => setNegativePrompt(e.target.value)} className="w-full p-2 border rounded dark:bg-gray-800" />
+                    <select value={imageSize} onChange={e => setImageSize(e.target.value)} className="w-full p-2 border rounded dark:bg-gray-800">
+                        <option>1024x1024</option>
+                        <option>512x512</option>
+                        <option>1024x1792</option>
+                    </select>
+                    <button onClick={generate} className="bg-purple-600 text-white px-4 py-2 rounded-lg hover:bg-purple-700"><i className="fas fa-magic"></i> Generate (mock)</button>
+                    {generatedImageUrl && (
+                        <div className="mt-4">
+                            <img src={generatedImageUrl} alt="generated" className="max-w-full rounded shadow" />
+                            <a href={generatedImageUrl} download className="inline-block mt-2 bg-green-600 text-white px-3 py-1 rounded"><i className="fas fa-download"></i> Download</a>
+                        </div>
+                    )}
+                </div>
+            );
+        }
+
+        // ---------- Hindi Novel Writer Panel (mock) ----------
+        function HindiNovelPanel() {
+            const { novelGenre, novelIdea, novelChapterLength, novelLanguage, novelChapters, setNovelField, addNovelChapter } = useModeStore();
+            const generateChapter = () => {
+                const dummy = "यह एक काल्पनिक अध्याय है। हिंदी में स्वचालित रूप से लिखा गया। कहानी आगे बढ़ती है...";
+                addNovelChapter({ title: 'अध्याय ' + (novelChapters.length+1), content: dummy });
+            };
+            return (
+                <div className="flex-1 p-4 space-y-4 overflow-y-auto">
+                    <h2 className="text-xl font-semibold">🖋️ हिंदी उपन्यास लेखक</h2>
+                    <select value={novelGenre} onChange={e => setNovelField('novelGenre', e.target.value)} className="w-full p-2 border rounded dark:bg-gray-800">
+                        <option>रोमांस</option><option>रहस्य</option><option>साहसिक</option><option>प्रेमकथा</option>
+                    </select>
+                    <textarea placeholder="कहानी का विचार / सारांश" value={novelIdea} onChange={e => setNovelField('novelIdea', e.target.value)} rows="3" className="w-full p-2 border rounded dark:bg-gray-800"></textarea>
+                    <select value={novelChapterLength} onChange={e => setNovelField('novelChapterLength', e.target.value)} className="w-full p-2 border rounded dark:bg-gray-800"><option>medium</option><option>short</option><option>long</option></select>
+                    <button onClick={generateChapter} className="bg-amber-600 text-white px-4 py-2 rounded-lg"><i className="fas fa-feather"></i> अध्याय बनाएँ (मॉक)</button>
+                    <div className="space-y-2 mt-4">
+                        {novelChapters.map((ch, i) => <div key={i} className="p-2 border rounded dark:border-gray-700"><h3 className="font-bold">{ch.title}</h3><p className="text-sm">{ch.content.substring(0,80)}…</p></div>)}
+                    </div>
+                </div>
+            );
+        }
+
+        // ---------- Study Assistant Panel (mock) ----------
+        function StudyPanel() {
+            return (<div className="flex-1 p-4"><h2 className="text-xl">📚 Study Assistant (mock) – explain, MCQ, step-by-step</h2><p>Interface for structured learning, formula highlights, etc.</p></div>);
+        }
+
+        // ---------- Web Search Panel (mock) ----------
+        function WebSearchPanel() {
+            const { webSearchEnabled, toggleWebSearch } = useModeStore();
+            return (<div className="flex-1 p-4"><h2 className="text-xl">🌐 Web Search</h2><label className="flex items-center gap-2"><input type="checkbox" checked={webSearchEnabled} onChange={toggleWebSearch} /> Enable live search (mock sources)</label><p className="mt-2 text-sm text-gray-500">When enabled, AI fetches live data. Here we show placeholder results.</p><ul className="list-disc ml-5 mt-2"><li><a href="#" className="text-blue-600">Example result 1</a></li><li><a href="#" className="text-blue-600">Example result 2</a></li></ul></div>);
+        }
+
+        // ---------- Main App ----------
+        function App() {
+            const [settingsOpen, setSettingsOpen] = useState(false);
+            const { darkMode } = useSettingsStore();
+            const { createNewChat } = useChatStore();
+            const { currentMode } = useModeStore();
+
+            useEffect(() => {
+                if (darkMode) document.documentElement.classList.add('dark');
+                else document.documentElement.classList.remove('dark');
+            }, [darkMode]);
+
+            // create initial chat if none
+            useEffect(() => {
+                const { chats, createNewChat } = useChatStore.getState();
+                if (chats.length === 0) createNewChat();
+            }, []);
+
+            return (
+                <div className="flex h-full w-full">
+                    <Sidebar onNewChat={createNewChat} onOpenSettings={() => setSettingsOpen(true)} />
+                    <div className="flex-1 flex flex-col">
+                        <ModeSelector />
+                        {currentMode === 'chat' && <ChatArea />}
+                        {currentMode === 'image' && <ImageGenPanel />}
+                        {currentMode === 'hindi' && <HindiNovelPanel />}
+                        {currentMode === 'study' && <StudyPanel />}
+                        {currentMode === 'websearch' && <WebSearchPanel />}
+                        {currentMode === 'deepthink' && <div className="flex-1 p-4"><h2>🧠 Deep Thinking mode (mock reasoning)</h2><ChatArea /></div>}
+                    </div>
+                    <SettingsModal isOpen={settingsOpen} onClose={() => setSettingsOpen(false)} />
+                </div>
+            );
+        }
+
+        const root = ReactDOM.createRoot(document.getElementById('root'));
+        root.render(<App />);
+    </script>
+</body>
+</html>
